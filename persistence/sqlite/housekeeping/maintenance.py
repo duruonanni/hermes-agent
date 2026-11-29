@@ -235,6 +235,24 @@ class SQLiteSessionMaintenance(SessionPortability):
 
     # ── prune and sweeps ──────────────────────────────────────────────────
 
+    def compress_settled_results(self, *, batch: Optional[int] = None) -> int:
+        """Store settled result rows compressed when that is smaller; no reader sees a change.
+
+        Chunked by ``batch`` rows per write transaction: a store carrying hundreds of writable rows
+        would otherwise hold the writer for seconds while settlements queue behind it.
+        """
+        from ._compression import BATCH_ROWS, compress_settled_results, mark_settled_result_compression
+        size = BATCH_ROWS if batch is None else batch
+        holder = self._store.holder()
+        total = 0
+        while True:
+            done = holder._execute_write(lambda conn: compress_settled_results(conn, limit=size))
+            total += done
+            if done < size:
+                break
+        holder._execute_write(mark_settled_result_compression)
+        return total
+
     def prune_sessions(self, older_than_days: Optional[float] = 90, source: Optional[str] = None, *,
                        criteria: PruneCriteria = PruneCriteria(), exclude_active_write_guards: bool = False,
                        media_root: str) -> PruneResult:

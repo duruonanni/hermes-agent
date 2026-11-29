@@ -1221,10 +1221,25 @@ sessions:
   vacuum_after_prune: true  # reclaim disk space after a pruning sweep
   min_vacuum_interval_days: 30 # don't rewrite the DB more often than this
   min_interval_hours: 24    # don't re-run the sweep more often than this
+  compress_settled_results: true # default is true — see "Settled-result compression" below
 ```
 
 Installs that set any of these keys explicitly keep their values; only unset
 keys follow the defaults.
+
+### Settled-result compression
+
+Every settled turn keeps one stored result in `state.db` (its reply, outcome flags, usage and a copy
+of that turn's transcript). Nothing reclaims those rows while their session lives — prunes only
+reach deleted sessions — so a long-lived DM or a cron-heavy install accumulates them.
+
+`sessions.compress_settled_results` (default `true`) stores those rows compressed once they pass
+16 KiB, which is where the bytes are: measured on a 2.5 GB store, 1,159 rows held 126 MB and
+**compressed to 60 MB (52% smaller)** with no change to what any reader sees — a row keeps its exact
+bytes and is only inflated when it is read. Nothing is deleted, the reply and accounting stay
+inclusive, and exact retries replay identically. The pass runs at most once per
+`sessions.min_interval_hours` and runs even when `auto_prune` is off, because it deletes nothing.
+Set it to `false` to keep rows in their original text form.
 
 Only **ended** sessions are ever deleted. Active sessions are never auto-pruned,
 regardless of age. Ended sessions are aged from their last activity — the

@@ -2,6 +2,7 @@
 
 
 import json
+import zlib
 from persistence.sqlite._state.keys import admission_fingerprint
 
 
@@ -18,6 +19,43 @@ WORKER_PREFIX = 'gateway.terminal_worker.v1.'
 
 
 _STORED = '_stored'
+
+
+#: Rows at or above this many bytes are stored zlib-compressed (a BLOB behind ``_PACKED_MAGIC``).
+#: Below it the row stays text: compression saves single-digit kilobytes there and costs a decode on
+#: every read, while the megabytes live in the large rows.
+COMPRESS_MIN_BYTES = 16 * 1024
+
+
+#: Leading bytes of a compressed stored-result row. A row in this shape is NOT JSON: ``load_result``
+#: inflates it before parsing, and every stored-result reader in this tree reads through
+#: ``load_result``. An older release reading such a row sees bytes where it expects text (the same
+#: upgrade-only direction ``encode_result``'s envelope already takes).
+_PACKED_MAGIC = b'\x00hermz1\x00'
+
+
+def store_result_text(text):
+    """The ``state_meta.value`` a stored result is written as: ``text`` unchanged, or a compressed
+    BLOB when that is strictly smaller.
+
+    Lossless: inflating the BLOB yields exactly ``text``, so every reader that decodes through
+    ``load_result`` observes the same stored result, byte for byte.
+    """
+    raw = text.encode('utf-8') if isinstance(text, str) else bytes(text)
+    if len(raw) < COMPRESS_MIN_BYTES:
+        return text
+    packed = _PACKED_MAGIC + zlib.compress(raw, 9)
+    return packed if len(packed) < len(raw) else text
+
+
+def result_text(value):
+    """The JSON text of a stored result row, whichever shape it was stored in."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        if raw.startswith(_PACKED_MAGIC):
+            return zlib.decompress(raw[len(_PACKED_MAGIC):]).decode('utf-8')
+        return raw.decode('utf-8')
+    return value
 
 
 def encode_result(result):
@@ -45,10 +83,13 @@ def encode_result(result):
 def load_result(text):
     """Decode a stored result row. Only a row carrying ``encode_result``'s exact envelope is
     decoded (to the dict it encoded, key order included); every other row, including all rows
-    written before it, is returned as stored."""
+    written before it, is returned as stored.
+
+    ``text`` may be the compressed BLOB ``store_result_text`` writes: it is inflated first, so a
+    reader cannot tell a compressed row from the text row it was written as."""
     # Decodes in place: safe only because each call parses its own copy. A cache in front of this
     # must hand out copies, never the decoded dict itself.
-    result = json.loads(text)
+    result = json.loads(result_text(text))
     if not isinstance(result, dict) or not isinstance(envelope := result.get(_STORED), dict):
         return result
     if envelope.keys() == {'v', 'raw'} and type(envelope['v']) is int and envelope['v'] == 1:
