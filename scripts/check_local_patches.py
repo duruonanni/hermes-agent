@@ -14,8 +14,53 @@ import asyncio
 import inspect
 import os
 import pathlib
+import subprocess
 import sys
 from types import SimpleNamespace
+
+
+def _load_config_yaml(text: str) -> dict:
+    """读 config.yaml：PyYAML → ruamel.yaml → 正则兜底。
+
+    cron 的 no_agent 脚本跑在 Hermes 托管 venv（py3.14）里，那里没有 PyYAML，
+    只有 ruamel.yaml；写死 `import yaml` 会让体检脚本自己抛 ModuleNotFoundError，
+    被 main() 当成「补丁缺失」，误报补丁丢失。
+    """
+    try:
+        import yaml  # 本机 venv (3.11) 有
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        return yaml.safe_load(text) or {}
+    try:
+        from ruamel.yaml import YAML as _RuamelYAML
+    except ImportError:
+        return _read_config_fallback(text)
+    return _RuamelYAML(typ="safe").load(text) or {}
+
+
+def _read_config_fallback(text: str) -> dict:
+    """连 ruamel 都没有时：只捞 platforms.feishu.extra 里够用的一层（缩进块）。"""
+    out: dict = {"platforms": {"feishu": {"extra": {}}}}
+    lines = text.splitlines()
+    extra_indent = None
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("extra:"):
+            extra_indent = len(line) - len(line.lstrip())
+            continue
+        if extra_indent is not None:
+            indent = len(line) - len(line.lstrip())
+            if indent <= extra_indent:
+                extra_indent = None
+                continue
+            m = __import__("re").match(r"thread_require_mention:\s*(true|false|True|False)", stripped)
+            if m:
+                out["platforms"]["feishu"]["extra"]["thread_require_mention"] = (
+                    m.group(1).lower() == "true")
+    return out
 
 
 def _adapter_path(repo: str) -> pathlib.Path:
@@ -60,8 +105,7 @@ def check_feishu_thread_mention(repo: str) -> tuple[bool, str]:
     if "thread_require_mention" not in text:
         return False, "adapter.py 里没有 thread_require_mention（话题免@能力缺失）"
 
-    import yaml  # 本检查用 venv python 跑，有 yaml
-
+    cfg = _load_config_yaml(pathlib.Path.home().joinpath(".hermes/config.yaml").read_text())
     _, FeishuAdapter, FeishuGroupRule = _load_adapter(repo)
     fn = FeishuAdapter._require_mention_for
     if "thread_id" not in inspect.signature(fn).parameters:
@@ -70,7 +114,6 @@ def check_feishu_thread_mention(repo: str) -> tuple[bool, str]:
     # 行为核对：拿真实配置里的第一个「群级 thread_require_mention: false」。
     # 不实例化 adapter（1.0.0 起 Platform('feishu') 由插件注册，体检进程里没有注册上下文），
     # 只喂 _require_mention_for 用到的三个属性。
-    cfg = yaml.safe_load(pathlib.Path.home().joinpath(".hermes/config.yaml").read_text())
     extra = ((cfg.get("platforms") or {}).get("feishu") or {}).get("extra") or {}
     rules = extra.get("group_rules") or {}
     thread_free = [k for k, v in rules.items() if isinstance(v, dict)
@@ -156,9 +199,36 @@ def check_feishu_topic_send_anchor(repo: str) -> tuple[bool, str]:
     return True, "缓存锚点生效：reply 到 om_seed + reply_in_thread=True，未使用 receive_id_type=thread_id"
 
 
+def check_cron_topic_live_send_dict_guard(repo: str) -> tuple[bool, str]:
+    """cron 话题投递成功后读 thread_fallback 前必须先确认 raw_response 是 dict（#153500 双发）。"""
+    src = pathlib.Path(repo) / "cron/scheduler_delivery.py"
+    if not src.exists():
+        return False, f"找不到 {src}"
+    text = src.read_text(encoding="utf-8", errors="ignore")
+    if "isinstance(send_raw_response, dict)" not in text:
+        return False, "scheduler_delivery.py 缺 raw_response 的 dict 守卫（补丁 0003 未重放）"
+    test_file = pathlib.Path(repo) / "tests/cron/test_cron_live_send_non_dict_raw_response.py"
+    if not test_file.exists():
+        # 上游合并同题修复后 0003 会被 git am 跳过（源码有守卫、测试文件不在），仍算在位。
+        return True, "dict 守卫在（回归测试文件不在；若上游已合并可清理 0003）"
+    py = pathlib.Path(repo) / ".venv/bin/python"
+    if not py.exists():
+        py = pathlib.Path(sys.executable)
+    proc = subprocess.run(
+        [str(py), "-m", "pytest", str(test_file), "-q", "-p", "no:cacheprovider"],
+        cwd=repo, capture_output=True, text=True, timeout=120,
+    )
+    lines = (proc.stdout or "").strip().splitlines()
+    tail = lines[-1] if lines else (proc.stderr or "").strip().splitlines()[-1:]
+    if proc.returncode == 0:
+        return True, f"dict 守卫在，回归测试通过（{str(tail).split(' in ')[0]}）"
+    return False, f"回归测试失败 rc={proc.returncode}: {str(tail)[:200]}"
+
+
 CHECKS = [
     ("feishu-thread-mention-gate", check_feishu_thread_mention),
     ("feishu-topic-send-anchor", check_feishu_topic_send_anchor),
+    ("cron-topic-live-send-dict-guard", check_cron_topic_live_send_dict_guard),
 ]
 
 
