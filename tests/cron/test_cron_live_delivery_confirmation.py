@@ -437,3 +437,42 @@ class TestThreadedSendWithAnSdkRawResponse:
 
         assert "configured thread_id 99" in error
         assert standalone_calls == []
+
+    @pytest.mark.parametrize(
+        "raw_response",
+        [None, False, "", "opaque", {}, {"thread_fallback": False}, {"thread_fallback": None}],
+    )
+    def test_falsey_or_non_dict_raw_response_still_delivers_once(self, raw_response):
+        result = _SendResult(message_id="om_2", raw_response=raw_response)
+        error, router_calls, standalone_calls = _run(_job(thread_id="99"), "Nightly report.", result)
+
+        assert error is None
+        assert len(router_calls) == 1
+        assert standalone_calls == []
+
+    def test_object_attribute_named_thread_fallback_is_not_read(self):
+        """Only the dict contract publishes thread_fallback; an SDK attribute is not a key."""
+
+        class _SdkResponse:
+            thread_fallback = True
+
+        result = _SendResult(message_id=1, raw_response=_SdkResponse())
+        error, _, standalone_calls = _run(_job(thread_id="99"), "Nightly report.", result)
+
+        assert error is None
+        assert standalone_calls == []
+
+    def test_requested_thread_id_wins_in_the_diagnostic(self):
+        result = _SendResult(
+            message_id=1, raw_response={"thread_fallback": True, "requested_thread_id": "42"})
+        error, _, standalone_calls = _run(_job(thread_id="99"), "Nightly report.", result)
+
+        assert "configured thread_id 42" in error
+        assert standalone_calls == []
+
+    def test_no_thread_id_never_reads_the_payload(self):
+        result = _SendResult(message_id=1, raw_response=object())
+        error, _, standalone_calls = _run(_job(), "Nightly report.", result)
+
+        assert error is None
+        assert standalone_calls == []
